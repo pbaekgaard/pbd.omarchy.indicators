@@ -2,7 +2,10 @@
 # Blocks or unblocks AI CLI tools by swapping their real executable for a
 # stub that refuses to run.
 #
-# Usage: ai-lockout.sh {status|toggle|menu-toggle|lock|unlock|unlock-now|exclude|exclusion}
+# Usage: ai-lockout.sh [--dry-run] {status|toggle|menu-toggle|lock|unlock|unlock-now|exclude|exclusion}
+#   --dry-run   - print what would happen without touching any binary,
+#                 /etc/hosts, state file, or notification (safe for testing,
+#                 e.g. from an AI agent that would otherwise block itself)
 #   status      - prints "locked" (exit 0) or "unlocked" (exit 1)
 #   toggle      - locks if unlocked; if locked, exits 3 (caller must run `unlock`)
 #   menu-toggle - like toggle, but opens the gated unlock in a floating
@@ -19,6 +22,14 @@ set -euo pipefail
 
 TARGETS=(copilot claude opencode codex)
 
+DRY_RUN=0
+if [[ "${1:-}" == "--dry-run" ]]; then
+  DRY_RUN=1
+  shift
+fi
+
+dry() { echo "[dry-run] $*" >&2; }
+
 # Quickshell's Process spawns without a login shell environment, so $HOME may
 # be unset even though this always runs as the invoking user. Fall back to
 # the passwd database instead of assuming $HOME is inherited.
@@ -34,12 +45,16 @@ LOCK_FLAG="$STATE_DIR/locked"
 PATHS_FILE="$STATE_DIR/paths.list"
 BACKUP_DIR="$STATE_DIR/backups"
 EXCLUSION_FILE="$STATE_DIR/exclusion_until"
+# While this file exists, unlocking skips the password/cooldown/phrase gate
+# (an active exclusion is still honoured). For testing the bar button only.
+EASY_FLAG="$STATE_DIR/easy-mode"
+SHADOW_DIR="${AI_LOCKOUT_SHADOW_DIR:-$HOME/.bun/bin}"
 
 # Marker embedded in the stub script so we can recognize it (and refuse to
 # "back up" a stub over itself if lock is somehow called twice).
 STUB_MARKER="# AI_LOCKOUT_STUB"
 
-mkdir -p "$STATE_DIR" "$BACKUP_DIR"
+(( DRY_RUN )) || mkdir -p "$STATE_DIR" "$BACKUP_DIR"
 
 is_locked() {
   [[ -f "$LOCK_FLAG" ]]
@@ -85,6 +100,7 @@ resolve_path() {
 # may close it before a printed message can be read).
 write_stub() {
   local cmd="$1" path="$2" tmp
+  if (( DRY_RUN )); then dry "write stub for $cmd at $path"; return 0; fi
   # Write to a temp file in the same directory, then rename over the
   # target instead of writing to $path directly. If $path is the
   # currently-running executable (e.g. locking out `copilot` while this
@@ -114,6 +130,7 @@ STUB
 # styling/glyph support across the desktop.
 notify_state_change() {
   local glyph="$1" title="$2" body="$3"
+  if (( DRY_RUN )); then dry "notify: $title - $body"; return 0; fi
   if command -v omarchy >/dev/null 2>&1; then
     omarchy notification send --app-name="AI Lockout" -g "$glyph" -u normal -t 6000 "$title" "$body" >/dev/null 2>&1 || true
   elif command -v notify-send >/dev/null 2>&1; then
@@ -122,18 +139,34 @@ notify_state_change() {
 }
 
 do_lock() {
-  if is_locked; then return 0; fi
-  : > "$PATHS_FILE"
+  if is_locked; then (( DRY_RUN )) && dry "already locked, nothing to do"; return 0; fi
+  if (( DRY_RUN )); then dry "truncate $PATHS_FILE"; else : > "$PATHS_FILE"; fi
   for cmd in "${TARGETS[@]}"; do
     path=$(resolve_path "$cmd")
     if [[ -n "$path" && -x "$path" ]] && ! grep -q "^$STUB_MARKER" "$path" 2>/dev/null; then
-      cp -p "$path" "$BACKUP_DIR/$cmd"
-      write_stub "$cmd" "$path"
-      echo "$cmd|$path" >> "$PATHS_FILE"
+      if [[ -w "$(dirname "$path")" ]]; then
+        if (( DRY_RUN )); then
+          dry "back up $path to $BACKUP_DIR/$cmd and record it in $PATHS_FILE"
+        else
+          cp -p "$path" "$BACKUP_DIR/$cmd"
+        fi
+        write_stub "$cmd" "$path"
+        (( DRY_RUN )) || echo "$cmd|$path" >> "$PATHS_FILE"
+      else
+        # Package-managed binaries (e.g. /usr/bin/copilot) are root-owned, so
+        # shadow them with a stub in a user dir that precedes /usr/bin on PATH.
+        if (( DRY_RUN )); then
+          dry "$path is not writable; would shadow it and record it in $PATHS_FILE"
+        else
+          mkdir -p "$SHADOW_DIR"
+        fi
+        write_stub "$cmd" "$SHADOW_DIR/$cmd"
+        (( DRY_RUN )) || echo "$cmd|$SHADOW_DIR/$cmd|shadow" >> "$PATHS_FILE"
+      fi
     fi
   done
   do_domain_lock
-  touch "$LOCK_FLAG"
+  if (( DRY_RUN )); then dry "touch $LOCK_FLAG"; else touch "$LOCK_FLAG"; fi
   notify_state_change "󱚧" "AI Availability: OFF" "AI CLIs and sites are now blocked."
 }
 
@@ -147,7 +180,7 @@ exclusion_until() {
     echo "$until"
     return 0
   fi
-  rm -f "$EXCLUSION_FILE"
+  (( DRY_RUN )) || rm -f "$EXCLUSION_FILE"
   return 1
 }
 
@@ -161,8 +194,12 @@ exclusion_refuse_message() {
 do_unlock() {
   if exclusion_refuse_message; then return 1; fi
   if [[ -f "$PATHS_FILE" ]]; then
-    while IFS='|' read -r cmd path; do
-      if [[ -n "$cmd" && -n "$path" && -f "$BACKUP_DIR/$cmd" ]]; then
+    while IFS='|' read -r cmd path kind; do
+      if (( DRY_RUN )); then
+        dry "restore $cmd ($path${kind:+, $kind})"
+      elif [[ "$kind" == "shadow" ]]; then
+        [[ -n "$path" ]] && rm -f "$path"
+      elif [[ -n "$cmd" && -n "$path" && -f "$BACKUP_DIR/$cmd" ]]; then
         tmp="$(dirname "$path")/.$(basename "$path").ai-lockout.tmp"
         cp -p "$BACKUP_DIR/$cmd" "$tmp"
         mv -f "$tmp" "$path"
@@ -171,7 +208,7 @@ do_unlock() {
     done < "$PATHS_FILE"
   fi
   do_domain_unlock
-  rm -f "$LOCK_FLAG" "$PATHS_FILE"
+  if (( DRY_RUN )); then dry "remove $LOCK_FLAG and $PATHS_FILE"; else rm -f "$LOCK_FLAG" "$PATHS_FILE"; fi
   notify_state_change "󰚩" "AI Availability: ON" "AI CLIs and sites are now allowed."
 }
 
@@ -192,6 +229,7 @@ domain_block_notify_missing() {
 }
 
 do_domain_lock() {
+  if (( DRY_RUN )); then dry "sudo -n $DOMAIN_BLOCK_BIN lock (edits /etc/hosts)"; return 0; fi
   if [[ -x "$DOMAIN_BLOCK_BIN" ]]; then
     sudo -n "$DOMAIN_BLOCK_BIN" lock 2>/dev/null || domain_block_notify_missing
   else
@@ -200,6 +238,7 @@ do_domain_lock() {
 }
 
 do_domain_unlock() {
+  if (( DRY_RUN )); then dry "sudo -n $DOMAIN_BLOCK_BIN unlock (edits /etc/hosts)"; return 0; fi
   if [[ -x "$DOMAIN_BLOCK_BIN" ]]; then
     sudo -n "$DOMAIN_BLOCK_BIN" unlock 2>/dev/null || true
   fi
@@ -282,7 +321,7 @@ exclude_picker() {
   echo
   gum confirm "Block AI until $(date -d "@$epoch" '+%A %d %b %Y %H:%M')? You will NOT be able to turn it on before then." || return 1
   do_lock
-  echo "$epoch" > "$EXCLUSION_FILE"
+  if (( DRY_RUN )); then dry "write $epoch to $EXCLUSION_FILE"; else echo "$epoch" > "$EXCLUSION_FILE"; fi
   notify_state_change "󱚧" "AI exclusion started" "AI stays off until $(date -d "@$epoch" '+%a %d %b %H:%M')."
 }
 
@@ -291,10 +330,15 @@ case "${1:-status}" in
     if is_locked; then echo locked; exit 0; else echo unlocked; exit 1; fi
     ;;
   toggle)
-    if is_locked; then exit 3; else do_lock; fi
+    if is_locked; then
+      if [[ -f "$EASY_FLAG" ]]; then do_unlock; else exit 3; fi
+    else
+      do_lock
+    fi
     ;;
   menu-toggle)
     if is_locked; then
+      if (( DRY_RUN )); then dry "open floating terminal running: unlock"; exit 0; fi
       exec omarchy-launch-floating-terminal-with-presentation "bash '$(readlink -f "$0")' unlock"
     else
       do_lock
@@ -306,15 +350,15 @@ case "${1:-status}" in
   unlock)
     if is_locked; then
       if exclusion_refuse_message; then
-        read -r -n 1 -s -p "Press any key to close." || true
+        (( DRY_RUN )) || read -r -n 1 -s -p "Press any key to close." || true
         exit 1
       fi
-      unlock_gate
+      if (( DRY_RUN )) || [[ -f "$EASY_FLAG" ]]; then do_unlock; else unlock_gate; fi
     fi
     ;;
   unlock-now) do_unlock ;;
   *)
-    echo "usage: ai-lockout.sh {status|toggle|menu-toggle|lock|unlock|unlock-now|exclude|exclusion}" >&2
+    echo "usage: ai-lockout.sh [--dry-run] {status|toggle|menu-toggle|lock|unlock|unlock-now|exclude|exclusion}" >&2
     exit 2
     ;;
 esac
